@@ -1,0 +1,216 @@
+# =============================================================================
+# Kubernetes Manifest for PHP SPA Application
+# Deployment and Service Configuration for AWS EKS
+# =============================================================================
+#
+# This manifest includes:
+# - Deployment: Manages the PHP application pods with replica sets
+# - Service: Exposes the application via LoadBalancer (Classic LB on AWS)
+#
+# Usage:
+#   kubectl apply -f application.yaml
+#   kubectl get pods -l app=php-spa-app
+#   kubectl get svc php-spa-service
+#
+# =============================================================================
+
+---
+# =============================================================================
+# Deployment Configuration
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: php-spa-deployment
+  labels:
+    app: php-spa-app
+    version: v1
+    environment: production
+spec:
+  # Number of pod replicas to run
+  replicas: 3
+
+  # Selector to identify pods managed by this deployment
+  selector:
+    matchLabels:
+      app: php-spa-app
+
+  # Rolling update strategy
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+  # Pod template specification
+  template:
+    metadata:
+      labels:
+        app: php-spa-app
+        version: v1
+    spec:
+      # Container specification
+      containers:
+        - name: php-container
+          # Image will be replaced by CI/CD pipeline with actual registry path
+          # Example: registry.gitlab.com/your-group/php-spa-project:latest
+          image: registry.gitlab.com/your-group/php-spa-project:latest
+
+          # Resource requests and limits
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+
+          # Container port (PHP built-in server default)
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+              name: http
+
+          # Environment variables
+          env:
+            - name: APP_ENV
+              value: "production"
+            - name: PHP_VERSION
+              value: "8.1"
+
+          # Liveness probe - checks if container is running
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # Readiness probe - checks if container is ready to serve traffic
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # Security context for container
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+
+      # Pod-level security context
+      securityContext:
+        fsGroup: 1000
+
+      # Restart policy
+      restartPolicy: Always
+
+      # DNS policy
+      dnsPolicy: ClusterFirst
+
+      # Termination grace period
+      terminationGracePeriodSeconds: 30
+
+---
+# =============================================================================
+# Service Configuration (LoadBalancer)
+# =============================================================================
+# Creates an AWS Classic Load Balancer to expose the application
+# The Load Balancer will be automatically provisioned by AWS
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: php-spa-service
+  labels:
+    app: php-spa-app
+  annotations:
+    # AWS Load Balancer annotations (optional)
+    # service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    # service.beta.kubernetes.io/aws-load-balancer-internal: "false"
+    # service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+spec:
+  # Service type - LoadBalancer creates an external load balancer
+  # Options: ClusterIP (internal), NodePort (specific port), LoadBalancer (external)
+  type: LoadBalancer
+
+  # Selector to identify target pods
+  selector:
+    app: php-spa-app
+
+  # Port configuration
+  ports:
+    - name: http
+      # Port on the load balancer (external)
+      port: 80
+      # Port on the container (target)
+      targetPort: 8000
+      # NodePort for health checks (range: 30000-32767)
+      nodePort: 30080
+      protocol: TCP
+
+  # Session affinity (optional)
+  # sessionAffinity: ClientIP
+
+---
+# =============================================================================
+# Horizontal Pod Autoscaler (Optional)
+# =============================================================================
+# Automatically scales the deployment based on CPU/memory utilization
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: php-spa-hpa
+  labels:
+    app: php-spa-app
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: php-spa-deployment
+
+  # Minimum and maximum replicas
+  minReplicas: 2
+  maxReplicas: 10
+
+  # Metrics for scaling
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+  # Scaling behavior
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+      selectPolicy: Max

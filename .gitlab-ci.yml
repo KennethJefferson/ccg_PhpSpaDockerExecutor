@@ -1,0 +1,254 @@
+# =============================================================================
+# GitLab CI/CD Pipeline Configuration
+# PHP SPA with Self-Managed Docker Executor Runner
+# =============================================================================
+#
+# This pipeline demonstrates:
+# - Self-managed GitLab Runner with Docker executor
+# - Composer dependency management
+# - PHP linting for syntax validation
+# - SAST (Static Application Security Testing)
+# - Docker image building with DinD (Docker-in-Docker)
+# - Kubernetes deployment to AWS EKS
+#
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Pipeline Stages
+# -----------------------------------------------------------------------------
+stages:
+  - build
+  - lint
+  - test
+  - package
+  - deploy
+
+# -----------------------------------------------------------------------------
+# Global Variables
+# -----------------------------------------------------------------------------
+variables:
+  # Docker configuration
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_DRIVER: overlay2
+
+  # Application configuration
+  PHP_VERSION: "8.1"
+
+  # AWS/EKS configuration
+  EKS_CLUSTER_NAME: "php-cluster"
+  AWS_REGION: "us-east-1"
+
+  # Kubernetes configuration
+  K8S_NAMESPACE: "default"
+
+# =============================================================================
+# STAGE 1: BUILD
+# =============================================================================
+# Install PHP dependencies using Composer
+# Uses the official Composer image for dependency management
+
+build:
+  stage: build
+  image: composer:latest
+  tags:
+    - ec2
+    - php
+  script:
+    - echo "Installing PHP dependencies..."
+    - composer install --no-interaction --prefer-dist --optimize-autoloader
+    - echo "Dependencies installed successfully!"
+  artifacts:
+    paths:
+      - vendor/
+    expire_in: 1 hour
+  cache:
+    key: composer-$CI_COMMIT_REF_SLUG
+    paths:
+      - vendor/
+
+# =============================================================================
+# STAGE 2: LINT
+# =============================================================================
+# Perform PHP syntax checking using php -l command
+# Validates code syntax before running tests
+
+lint:
+  stage: lint
+  image: php:${PHP_VERSION}
+  tags:
+    - ec2
+    - php
+  dependencies:
+    - build
+  script:
+    - echo "Running PHP lint check..."
+    - php -l public/index.php
+    - php -l src/Calculator.php
+    - echo "Lint check passed!"
+  allow_failure: false
+
+# =============================================================================
+# STAGE 3: TEST (SAST)
+# =============================================================================
+# Static Application Security Testing
+# Includes GitLab's built-in SAST template for vulnerability scanning
+
+# Include GitLab SAST template
+include:
+  - template: Security/SAST.gitlab-ci.yml
+
+sast:
+  stage: test
+  tags:
+    - ec2
+    - php
+  variables:
+    SAST_EXCLUDED_PATHS: "vendor/, tests/"
+
+# PHPUnit Tests (optional - runs alongside SAST)
+phpunit:
+  stage: test
+  image: php:${PHP_VERSION}
+  tags:
+    - ec2
+    - php
+  dependencies:
+    - build
+  before_script:
+    - apt-get update && apt-get install -y unzip
+    - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+    - composer install --no-interaction
+  script:
+    - echo "Running PHPUnit tests..."
+    - ./vendor/bin/phpunit tests/ --testdox
+    - echo "All tests passed!"
+  allow_failure: true
+
+# =============================================================================
+# STAGE 4: PACKAGE
+# =============================================================================
+# Build Docker image and push to GitLab Container Registry
+# Uses Docker-in-Docker (DinD) service for building images inside containers
+
+package:
+  stage: package
+  image:
+    name: docker:20.10
+    entrypoint: [""]
+  services:
+    - docker:20.10-dind
+  tags: []  # Runs on shared runner (no login required for GitLab registry)
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - echo "Logging into GitLab Container Registry..."
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - echo "Building Docker image..."
+    - docker build -t $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA .
+    - docker tag $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE:latest
+    - echo "Pushing Docker image to registry..."
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_SHA
+    - docker push $CI_REGISTRY_IMAGE:latest
+    - echo "Docker image pushed successfully!"
+  only:
+    - main
+    - master
+
+# =============================================================================
+# STAGE 5: DEPLOY
+# =============================================================================
+# Deploy to AWS EKS cluster using kubectl
+# Uses AWS CLI image with kubectl installation
+
+deploy:
+  stage: deploy
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+  tags:
+    - ec2
+    - php
+  dependencies: []
+  before_script:
+    # Install kubectl
+    - echo "Installing kubectl..."
+    - curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    - chmod +x kubectl
+    - mv kubectl /usr/local/bin/
+    - kubectl version --client
+  script:
+    # Configure AWS credentials
+    - echo "Configuring AWS credentials..."
+    - aws configure set aws_access_key_id $AWS_ACCESS_KEY_ID
+    - aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY
+    - aws configure set default.region $AWS_REGION
+
+    # Update kubeconfig for EKS cluster
+    - echo "Updating kubeconfig for EKS cluster..."
+    - aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+    # Update image in Kubernetes manifest
+    - echo "Updating Kubernetes manifest with new image..."
+    - sed -i "s|image:.*|image: $CI_REGISTRY_IMAGE:latest|g" k8s/application.yaml
+
+    # Apply Kubernetes manifests
+    - echo "Deploying to Kubernetes..."
+    - kubectl apply -f k8s/application.yaml
+
+    # Wait for deployment to complete
+    - echo "Waiting for deployment rollout..."
+    - kubectl rollout status deployment/php-spa-deployment -n $K8S_NAMESPACE --timeout=300s
+
+    # Display deployment status
+    - echo "Deployment completed!"
+    - kubectl get pods -n $K8S_NAMESPACE -l app=php-spa-app
+    - kubectl get svc -n $K8S_NAMESPACE -l app=php-spa-app
+  environment:
+    name: production
+    url: http://$KUBE_INGRESS_BASE_DOMAIN
+  only:
+    - main
+    - master
+  when: manual
+
+# =============================================================================
+# Additional Jobs (Optional)
+# =============================================================================
+
+# Code Quality Check
+code_quality:
+  stage: test
+  image: php:${PHP_VERSION}
+  tags:
+    - ec2
+    - php
+  dependencies:
+    - build
+  before_script:
+    - apt-get update && apt-get install -y unzip
+    - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+    - composer require --dev phpmd/phpmd squizlabs/php_codesniffer
+  script:
+    - echo "Running PHP CodeSniffer..."
+    - ./vendor/bin/phpcs --standard=PSR12 src/ public/index.php || true
+    - echo "Running PHP Mess Detector..."
+    - ./vendor/bin/phpmd src/ text cleancode,codesize,controversial,design,naming,unusedcode || true
+  allow_failure: true
+
+# Cleanup old images
+cleanup:
+  stage: deploy
+  image:
+    name: docker:20.10
+    entrypoint: [""]
+  services:
+    - docker:20.10-dind
+  tags: []
+  script:
+    - echo "Cleaning up old Docker images..."
+    - docker system prune -af --filter "until=168h"
+  only:
+    - schedules
+  when: manual
